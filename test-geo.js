@@ -117,6 +117,9 @@ const HK = [22.3193, 114.1694];
 assert(Geo.haversineKm(HK, Geo.wgs84ToGcj02(HK[0], HK[1])) === 0, '境外坐标不做 GCJ-02 偏移');
 // 港澳台在地理包围盒内但官方制图用 WGS-84：若照搬「在中国境内就偏移」会平白加 555m
 assert(Geo.needsGcjOffset(39.9, 116.4) === true, '大陆坐标需要 GCJ-02 偏移');
+assert(Geo.needsGcjOffset(22.5512, 114.0594) === true, '深圳中心需要 GCJ-02 偏移（不被香港免偏框误吞）');
+assert(Geo.needsGcjOffset(22.5415, 113.9317) === true, '深圳南山需要 GCJ-02 偏移');
+assert(Geo.needsGcjOffset(22.5312, 114.0564) === true, '深圳福田需要 GCJ-02 偏移');
 assert(Geo.needsGcjOffset(22.3193, 114.1694) === false, '香港不施加 GCJ-02 偏移（否则瓦片上偏 500m）');
 assert(Geo.needsGcjOffset(22.1987, 113.5439) === false, '澳门不施加 GCJ-02 偏移');
 assert(Geo.needsGcjOffset(25.0330, 121.5654) === false, '台湾不施加 GCJ-02 偏移');

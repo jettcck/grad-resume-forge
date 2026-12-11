@@ -96,7 +96,7 @@ app.whenReady().then(async () => {
   t(panel.hasSvg === true, '离线相对位置图已渲染');
   t(panel.statCards === 4, '距离摘要包含定位覆盖率、最近、平均、最远四项');
   t(/阿里|腾讯/.test(panel.first), '距离行内容正常（' + panel.first + '）');
-  t(/高德/.test(panel.attr), '默认瓦片源是高德（署名：' + panel.attr + '）—— OSM 在部分国内网络不可达');
+  t(/腾讯|高德/.test(panel.attr), '默认瓦片源是国内源（署名：' + panel.attr + '）—— OSM 在部分国内网络不可达');
   t(panel.hasToggle === true, '「开启地图」按钮存在');
 
   // 5) 真的点开地图，等真实瓦片
@@ -113,7 +113,7 @@ app.whenReady().then(async () => {
     const nav = document.querySelector('.mv-map-nav');
     const fit = nav && [...nav.querySelectorAll('button')].find((b) => /显示全部/.test(b.textContent));
     if (fit) fit.click();
-    return { clicked: true, tiles: imgs, status: status, hasCanvas: !!canvas, hasNav: !!nav, isDataUrl: firstSrc.indexOf('data:image/png;base64,') === 0 };
+    return { clicked: true, tiles: imgs, status: status, hasCanvas: !!canvas, hasNav: !!nav, isDataUrl: /^data:image\/(png|jpeg|webp|gif|bmp);base64,/.test(firstSrc) };
   })()`);
   t(live.hasCanvas === true, '点击后地图画布出现（按钮真的接上了渲染）');
   t(live.hasNav === true, '地图提供缩放、显示全部和回到出发地控制');

@@ -707,6 +707,10 @@ function navigate(route) {
     window.removeEventListener('resize', _paperResizeHandler);
     _paperResizeHandler = null;
   }
+  // 离开投递页时，销毁在线地图实例，避免 window 级 pointer 监听与瓦片 DOM 泄漏
+  if (route !== 'apps' && window.MapView && typeof window.MapView.destroy === 'function') {
+    window.MapView.destroy();
+  }
   if (route === 'profile') renderProfile();
   if (route === 'resume') renderResumePage();
   if (route === 'jobs') renderJobs();

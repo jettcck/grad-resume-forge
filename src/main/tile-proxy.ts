@@ -20,6 +20,7 @@
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
+import dns from 'dns';
 
 export interface TileSource {
   id: string;
@@ -32,6 +33,8 @@ export interface TileSource {
   /** 必须展示的版权署名（OSM 的要求，界面要显示） */
   attribution: string;
   maxZoom: number;
+  /** 是否使用 TMS Y 轴（左下为原点，y = 2^z - 1 - y；腾讯瓦片为 TMS） */
+  tms?: boolean;
   /** 说明：是官方公开服务还是非官方/自建 */
   note?: string;
 }
@@ -41,6 +44,7 @@ export const BUILTIN_TILE_SOURCES: TileSource[] = [
     id: 'tencent',
     name: '腾讯地图（国内，GCJ-02）',
     datum: 'gcj02',
+    tms: true,
     url: 'https://rt{s}.map.gtimg.com/tile?z={z}&x={x}&y={y}&styleid=1',
     subdomains: ['0', '1', '2', '3'],
     attribution: '© 腾讯地图',
@@ -90,12 +94,20 @@ export function isBlockedHost(hostname: string): boolean {
     if (a >= 224) return true;                       // 组播/保留
     return false;
   }
-  // IPv6：回环、唯一本地、链路本地、以及 IPv4 映射写法
+  // IPv6：回环、唯一本地、链路本地、以及 IPv4 映射写法（含 Node URL 规范化后的十六进制形式 ::ffff:7f00:1）
   if (h.indexOf(':') >= 0) {
     if (h === '::1' || h === '::') return true;
     if (/^f[cd][0-9a-f]{2}:/.test(h)) return true;   // fc00::/7
     if (/^fe[89ab][0-9a-f]:/.test(h)) return true;   // fe80::/10
-    if (/^::ffff:/.test(h)) return isBlockedHost(h.replace(/^::ffff:/, ''));
+    if (/^::ffff:/.test(h)) {
+      const tail = h.replace(/^::ffff:/, '');
+      const hexPair = tail.match(/^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+      if (hexPair) {
+        const hi = parseInt(hexPair[1], 16), lo = parseInt(hexPair[2], 16);
+        return isBlockedHost(((hi >> 8) & 0xff) + '.' + (hi & 0xff) + '.' + ((lo >> 8) & 0xff) + '.' + (lo & 0xff));
+      }
+      return isBlockedHost(tail);
+    }
     return false;
   }
   return false;
@@ -131,13 +143,14 @@ export function validateTileCoords(z: unknown, x: unknown, y: unknown, maxZoom =
 
 export function buildTileUrl(src: TileSource, z: number, x: number, y: number): string {
   let url = String(src.url);
+  const tileY = src.tms ? (Math.pow(2, z) - 1 - y) : y;
   if (src.subdomains && src.subdomains.length) {
     url = url.replace(/\{s\}/g, src.subdomains[(x + y) % src.subdomains.length]);
   }
   return url
     .replace(/\{z\}/g, String(z))
     .replace(/\{x\}/g, String(x))
-    .replace(/\{y\}/g, String(y));
+    .replace(/\{y\}/g, String(tileY));
 }
 
 // ---------------- 抓取 + 缓存 ----------------
@@ -179,12 +192,16 @@ export interface FetchTileOptions {
   cacheDir: string;
   /** 便于测试注入 */
   fetchImpl?: typeof fetch;
+  /** 便于测试注入 DNS 解析（未传 fetchImpl 时对真实请求做 DNS 内网校验） */
+  lookupImpl?: (hostname: string) => Promise<Array<{ address: string }>>;
   timeoutMs?: number;
 }
 
-function cachePathFor(cacheDir: string, sourceId: string, z: number, x: number, y: number): string {
-  // 用哈希做文件名：避免路径里出现模板/密钥，也避免目录层数随着 z 增长
-  const key = crypto.createHash('sha1').update(sourceId + '/' + z + '/' + x + '/' + y).digest('hex');
+function cachePathFor(cacheDir: string, source: TileSource, z: number, x: number, y: number): string {
+  // 用哈希做文件名：避免路径里出现模板/密钥，同时包含模板 URL 防止改自定义源后命中旧缓存
+  const key = crypto.createHash('sha1')
+    .update(source.id + '|' + source.url + '/' + (source.tms ? 'tms/' : '') + z + '/' + x + '/' + y)
+    .digest('hex');
   return path.join(cacheDir, key + '.tile');
 }
 
@@ -218,7 +235,7 @@ export async function fetchTile(opts: FetchTileOptions): Promise<TileFetchResult
   const bad = validateTileCoords(z, x, y, source.maxZoom);
   if (bad) return { ok: false, error: bad };
 
-  const file = cachePathFor(cacheDir, source.id, z, x, y);
+  const file = cachePathFor(cacheDir, source, z, x, y);
   try {
     if (fs.existsSync(file)) {
       const buf = fs.readFileSync(file);
@@ -240,6 +257,19 @@ export async function fetchTile(opts: FetchTileOptions): Promise<TileFetchResult
     // 手动跟随跳转，每一跳都重新校验主机（否则 302 到内网就绕过了）
     for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
       const u = assertAllowedHop(url);
+      // 真实请求或显式注入 lookupImpl 时，对 DNS 解析出的所有 IP 做内网拦截（防 DNS 重绑定 / *.nip.io）
+      if (!opts.fetchImpl || opts.lookupImpl) {
+        const lookup = opts.lookupImpl || ((host: string) => dns.promises.lookup(host, { all: true }));
+        const records = await lookup(u.hostname);
+        if (!Array.isArray(records) || !records.length) {
+          throw new Error('瓦片主机无法解析（' + u.hostname + '）');
+        }
+        for (const rec of records) {
+          if (isBlockedHost(rec.address)) {
+            throw new Error('瓦片地址解析到内网 / 本机，已拒绝（' + u.hostname + '）');
+          }
+        }
+      }
       const r = await doFetch(u.href, {
         signal: ctl.signal,
         redirect: 'manual',

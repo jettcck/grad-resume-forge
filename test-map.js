@@ -26,7 +26,7 @@ function assert(cond, msg) {
 // ---------- 1) 内网/回环拦截 ----------
 const BLOCKED = ['localhost', '127.0.0.1', '127.1.2.3', '0.0.0.0', '10.0.0.5', '172.16.0.1', '172.31.255.254',
   '192.168.1.1', '169.254.169.254', '100.64.0.1', '224.0.0.1', '::1', 'fc00::1', 'fd12:3456::1', 'fe80::1',
-  '::ffff:127.0.0.1', 'foo.local', 'x.internal', ''];
+  '::ffff:127.0.0.1', '::ffff:7f00:1', '::ffff:a9fe:a9fe', 'foo.local', 'x.internal', ''];
 BLOCKED.forEach((h) => assert(T.isBlockedHost(h) === true, '拦截内网/保留主机：' + (h || '(空)')));
 const ALLOWED = ['tile.openstreetmap.org', 'webrd01.is.autonavi.com', 'a.tile.example.com', '8.8.8.8', '1.1.1.1'];
 ALLOWED.forEach((h) => assert(T.isBlockedHost(h) === false, '放行公网主机：' + h));
@@ -36,6 +36,8 @@ assert(T.isBlockedHost('172.15.0.1') === false && T.isBlockedHost('172.32.0.1') 
 assert(T.validateTemplate('https://tile.openstreetmap.org/{z}/{x}/{y}.png') === null, '合法 https 模板通过');
 assert(/https/.test(T.validateTemplate('http://tile.openstreetmap.org/{z}/{x}/{y}.png')), '拒绝 http 模板');
 assert(/内网|本机/.test(T.validateTemplate('https://127.0.0.1/{z}/{x}/{y}.png')), '拒绝指向本机的模板');
+assert(/内网|本机/.test(T.validateTemplate('https://[::ffff:127.0.0.1]/{z}/{x}/{y}.png')), '拒绝 IPv6 映射回环地址模板（防 Node URL 十六进制绕过）');
+assert(/内网|本机/.test(T.validateTemplate('https://[::ffff:169.254.169.254]/{z}/{x}/{y}.png')), '拒绝 IPv6 映射云元数据地址模板');
 assert(/内网|本机/.test(T.validateTemplate('https://192.168.1.10/tiles/{z}/{x}/{y}.png')), '拒绝指向内网的模板');
 assert(/缺少占位符/.test(T.validateTemplate('https://tile.example.com/{z}/{x}.png')), '缺 {y} 占位符被拒');
 assert(/缺少占位符/.test(T.validateTemplate('这不是网址')), '缺占位符时先报缺占位符（检查顺序明确，不误导）');
@@ -56,7 +58,8 @@ const tencent = T.BUILTIN_TILE_SOURCES.find((s) => s.id === 'tencent');
 const amap = T.BUILTIN_TILE_SOURCES.find((s) => s.id === 'amap');
 const osm = tencent;
 const u1 = T.buildTileUrl(tencent, 12, 3400, 1600);
-assert(/\{z\}|\{x\}|\{y\}|\{s\}/.test(u1) === false && u1.indexOf('z=12') > 0 && u1.indexOf('x=3400') > 0, '腾讯模板全部占位符都被替换（实得 ' + u1.slice(0, 100) + '…）');
+assert(/\{z\}|\{x\}|\{y\}|\{s\}/.test(u1) === false && u1.indexOf('z=12') > 0 && u1.indexOf('x=3400') > 0 && u1.indexOf('y=2495') > 0,
+  '腾讯模板占位符全部替换且 Y 轴按 TMS 反转（4096-1-1600=2495，实得 ' + u1.slice(0, 100) + '…）');
 assert(/rt[0-3]\.map\.gtimg\.com/.test(u1), '腾讯地图子域被替换');
 assert(!!amap, '内置源里有高德（备选；腾讯连不上时切它）');
 const u2 = T.buildTileUrl(amap, 12, 3400, 1600);
@@ -168,6 +171,26 @@ function countingFetch(resp) {
   // 自定义模板也要过同一套校验
   const bad = T.validateTemplate('https://10.0.0.1/{z}/{x}/{y}.png');
   assert(bad !== null, '自定义模板指向内网直接不给保存');
+
+  // DNS 解析指向内网必须拦下（防 DNS 重绑定 / nip.io）
+  const fDns = countingFetch(mkResp({ headers: { 'content-type': 'image/png' } }));
+  const rDns = await T.fetchTile({
+    source: osm, z: 11, x: 10, y: 10, cacheDir,
+    fetchImpl: fDns,
+    lookupImpl: async () => [{ address: '127.0.0.1' }]
+  });
+  assert(rDns.ok === false && /内网|本机/.test(rDns.error) && fDns.calls.length === 0,
+    'DNS 解析到内网 IP 时在发请求前直接拦截（实得：' + rDns.error + '）');
+
+  // 自定义瓦片源更换 URL 后不能命中旧源缓存
+  const customA = { id: 'custom', name: 'A', datum: 'wgs84', url: 'https://a.example.com/{z}/{x}/{y}.png', attribution: 'A', maxZoom: 19 };
+  const customB = { id: 'custom', name: 'B', datum: 'wgs84', url: 'https://b.example.com/{z}/{x}/{y}.png', attribution: 'B', maxZoom: 19 };
+  const fCustA = countingFetch(mkResp({ headers: { 'content-type': 'image/png' } }));
+  const fCustB = countingFetch(mkResp({ headers: { 'content-type': 'image/jpeg' }, body: JPEG }));
+  const rCustA = await T.fetchTile({ source: customA, z: 10, x: 1, y: 1, cacheDir, fetchImpl: fCustA });
+  const rCustB = await T.fetchTile({ source: customB, z: 10, x: 1, y: 1, cacheDir, fetchImpl: fCustB });
+  assert(rCustA.ok && rCustB.ok && rCustB.cached === false && fCustB.calls.length === 1,
+    '自定义源更换 URL 后不会误命中旧源缓存');
 
   // 清缓存
   const before = T.tileCacheStats(cacheDir).files;

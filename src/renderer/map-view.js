@@ -20,26 +20,40 @@
   const ORIGIN_FALLBACK_HINT = '还没有设置出发地';
 
   let _origin = null;        // { label, lat, lng, source }
+  let _originUserId = null;  // 防止切换账号时串用上一账号的出发地缓存
   let _effectiveOrigin = null; // 当前生效的出发地：可能是 _origin，也可能是按简历学校派生的值（不落库）
   let _tileSources = null;   // { builtin:[...], hasCustom, customName }
-  let _map = null;           // 在线地图状态（懒创建）
+  let _activeMap = null;     // 全局当前活跃地图实例（用于切页/重渲染时可靠释放 window 监听）
+  let _renderSeq = 0;        // 防止 async render 竞态重复挂载
+
+  function hasValidCoords(lat, lng) {
+    return lat != null && lat !== '' && lng != null && lng !== '' &&
+      Number.isFinite(Number(lat)) && Number.isFinite(Number(lng));
+  }
 
   // ---------------- 设置读写 ----------------
-  async function loadOrigin(force) {
-    if (_origin && !force) return _origin;
+  async function loadOrigin(force, userId) {
+    const uid = userId || null;
+    if (uid && _originUserId && _originUserId !== uid) {
+      _origin = null;
+      _effectiveOrigin = null;
+    }
+    if (_origin && !force && (!uid || _originUserId === uid)) return _origin;
     try {
       const cfg = await UI.call(window.api.settings.get(SETTINGS_KEY));
       _origin = (cfg && cfg.origin) || null;
+      _originUserId = uid;
     } catch (_) {
       _origin = null;
     }
     return _origin;
   }
 
-  async function saveOrigin(origin) {
+  async function saveOrigin(origin, userId) {
     const cfg = (await UI.call(window.api.settings.get(SETTINGS_KEY))) || {};
     await UI.call(window.api.settings.save(SETTINGS_KEY, Object.assign({}, cfg, { origin: origin })));
     _origin = origin;
+    if (userId) _originUserId = userId;
     _effectiveOrigin = origin;
     return origin;
   }
@@ -112,10 +126,10 @@
   // ---------------- 距离计算 ----------------
   /** 一家公司的坐标解析：手填/点选坐标优先，其次按 place 文本查表 */
   function resolveAppCoords(app) {
-    if (isFinite(app.lat) && isFinite(app.lng)) {
+    if (app && hasValidCoords(app.lat, app.lng)) {
       return { coords: [Number(app.lat), Number(app.lng)], level: app.placeSource || 'manual', label: app.place || '已定位' };
     }
-    if (app.place) {
+    if (app && app.place) {
       const p = window.Geo.parseLocation(app.place);
       if (p) return { coords: p.coords, level: p.level, label: p.label };
     }
@@ -249,6 +263,12 @@
   /** 限制缩放级别（滚轮/捏合/按钮/键盘全部经过它，杜绝 3 级以下或超过源上限） */
   function clampZoom(z, min, max) {
     return Math.max(min, Math.min(max, z));
+  }
+
+  /** 双指捏合缩放：缩放级别是对数刻度（scale = 2^z），距离比 ratio 对应增量 log2(ratio) */
+  function pinchZoom(startZoom, ratio, min, max) {
+    const safeRatio = (Number.isFinite(ratio) && ratio > 0) ? ratio : 1;
+    return clampZoom(startZoom + Math.log2(safeRatio), min, max);
   }
 
   /**
@@ -597,6 +617,10 @@
       if (_effectiveOrigin) points.push([_effectiveOrigin.coords ? _effectiveOrigin.coords[0] : _effectiveOrigin.lat, _effectiveOrigin.coords ? _effectiveOrigin.coords[1] : _effectiveOrigin.lng]);
       (ctx.located || []).forEach((r) => { if (r.coords) points.push(r.coords); });
       if (!points.length) return false;
+      if (points.length === 1) {
+        animateTo(points[0], Math.min(13, state.maxZoom));
+        return true;
+      }
       let best = 3;
       let center = points[0];
       for (let z = 3; z <= state.maxZoom; z++) {
@@ -716,7 +740,7 @@
       if (pts.length < 2 || !state.pinch) return;
       const dist = Math.hypot(pts[0][0] - pts[1][0], pts[0][1] - pts[1][1]);
       const ratio = dist / (state.pinch.dist || 1);
-      const viewZ = clampZ(state.pinch.zoom * ratio);
+      const viewZ = pinchZoom(state.pinch.zoom, ratio, MIN_ZOOM, state.maxZoom);
       const p = toCanvasPx((pts[0][0] + pts[1][0]) / 2, (pts[0][1] + pts[1][1]) / 2);
       const mx = p[0], my = p[1];
       state.pinch.ax = mx; state.pinch.ay = my;
@@ -886,7 +910,8 @@
       layer.style.transition = 'transform .1s ease-out';
       layer.style.transformOrigin = ax + 'px ' + ay + 'px';
       layer.style.transform = 'translate(0px,0px) scale(' + s + ')';
-      // 标注层做同样的变换（不重画）：已提交的标注绕锚点缩放后，与小数级别下的真实位置一致
+      // 标注层做同样的变换与缓动（不重画）：已提交的标注绕锚点缩放后，与小数级别下的真实位置一致
+      overlay.style.transition = 'transform .1s ease-out';
       overlay.style.transformOrigin = ax + 'px ' + ay + 'px';
       overlay.style.transform = 'translate(0px,0px) scale(' + s + ')';
       updateReadout();
@@ -997,23 +1022,37 @@
         canvas.removeEventListener('wheel', onWheel);
         canvas.removeEventListener('dblclick', onDblClick);
         canvas.removeEventListener('keydown', onKeyDown);
-        if (window.MapView && window.MapView._internal) window.MapView._internal.current = null;
+        if (_activeMap === api) _activeMap = null;
+        if (window.MapView && window.MapView._internal && window.MapView._internal.current === api) {
+          window.MapView._internal.current = null;
+        }
       }
     };
+    _activeMap = api;
     // 诊断脚本（CDP）要能读到实时 state 调纯函数，这里挂上去
     if (window.MapView && window.MapView._internal) window.MapView._internal.current = api;
     return api;
   }
 
+  function destroyActiveMap() {
+    if (_activeMap && typeof _activeMap.destroy === 'function') {
+      _activeMap.destroy();
+    }
+    _activeMap = null;
+  }
+
   // ---------------- 主渲染 ----------------
   async function render(host, ctx) {
+    const seq = ++_renderSeq;
+    destroyActiveMap();
     if (host._mvMap && typeof host._mvMap.destroy === 'function') host._mvMap.destroy();
     host._mvMap = null;
     host.innerHTML = '';
     // 出发地优先级：用户显式设置 > 简历学校自动定位 > 简历城市自动定位 > 未设置。
     // 自动定位只派生不落库——用户改了简历里的学校，这里跟着变；
     // 只有用户自己搜过/点过，才写进 settings。
-    const origin = (await loadOrigin()) || await deriveOriginFromProfile(ctx);
+    const origin = (await loadOrigin(false, ctx && ctx.userId)) || await deriveOriginFromProfile(ctx);
+    if (seq !== _renderSeq) return;
     _effectiveOrigin = origin;
     const apps = ctx.applications || [];
     const rows = distanceRows(apps, origin);
@@ -1046,7 +1085,8 @@
       // 不必在「设置出发地 → 保存 → 回到页面」之间来回切换。
       let mapSection = null;
       try {
-        mapSection = await buildMapSection(host, ctx, null, located);
+        mapSection = await buildMapSection(host, ctx, null, located, seq);
+      if (seq !== _renderSeq) return;
       } catch (err) {
         mapSection = el('div', { class: 'mv-card' }, [
           el('div', { class: 'mv-card-head' }, [el('h4', {}, ['在线地图（可选）'])]),
@@ -1142,7 +1182,8 @@
     // 在线地图（可选）：**整块失败也只降级这一块**，离线对比部分必须照常可用
     let mapSection = null;
     try {
-      mapSection = await buildMapSection(host, ctx, origin, located);
+      mapSection = await buildMapSection(host, ctx, origin, located, seq);
+      if (seq !== _renderSeq) return;
     } catch (err) {
       mapSection = el('div', { class: 'mv-card' }, [
         el('div', { class: 'mv-card-head' }, [el('h4', {}, ['在线地图（可选）'])]),
@@ -1169,10 +1210,11 @@
   }
 
   // ---------------- 在线地图区块 ----------------
-  async function buildMapSection(host, ctx, origin, located) {
+  async function buildMapSection(host, ctx, origin, located, seq) {
     const card = el('div', { class: 'mv-card mv-map-card' });
     const tiles = await loadTileConfig();
     const sources = await UI.call(window.api.map.sources());
+    if (seq != null && seq !== _renderSeq) return card;
     // 默认使用官方腾讯地图源；不在前端暴露密钥，后续地址解析/SDK 请求走授权代理。
     const currentId = tiles.sourceId || 'tencent';
     const builtin = (sources && sources.builtin) || [];
@@ -1296,7 +1338,7 @@
       // 「显示全部投递点」——否则一开机视野被拉到全国包围盒中心，用户以为
       // 屏幕中间就是自己，点下去出发地跑偏几百公里（真实出过的事故）。
       map = createMap(mapHost, {
-        center: center, zoom: origin ? 11 : (located.length ? 10 : 12), sourceId: cur.id, datum: cur.datum,
+        center: center, zoom: origin ? 11 : (located.length ? 10 : 4), sourceId: cur.id, datum: cur.datum,
         maxZoom: cur.maxZoom, located: located, fitAll: !origin, target: targetState,
         home: origin ? center : null, homeLabel: origin ? '出发地' : '',
         onPick: async (ll, target) => {
@@ -1371,7 +1413,7 @@
       clearTimeout(guard);
       const lat = Number(pos.coords.latitude), lng = Number(pos.coords.longitude);
       if (!isFinite(lat) || !isFinite(lng)) { UI.toast('系统返回的定位坐标无效', 'err'); return; }
-      await saveOrigin({ label: '我的当前位置', lat: Number(lat.toFixed(6)), lng: Number(lng.toFixed(6)), source: 'geolocation', accuracy: Number(pos.coords.accuracy || 0) });
+      await saveOrigin({ label: '我的当前位置', lat: Number(lat.toFixed(6)), lng: Number(lng.toFixed(6)), source: 'geolocation', accuracy: Number(pos.coords.accuracy || 0) }, ctx && ctx.userId);
       UI.toast('已获取当前位置，距离将按当前位置重新排序', 'ok');
       if (ctx.onChanged) await ctx.onChanged();
     }, (err) => {
@@ -1410,7 +1452,7 @@
     if (target && target.type === 'app' && target.appId) {
       const app = (ctx.applications || []).find((a) => a.id === target.appId);
       if (!app) return;
-      const prev = isFinite(app.lat) && isFinite(app.lng) ? [Number(app.lat), Number(app.lng)] : null;
+      const prev = hasValidCoords(app.lat, app.lng) ? [Number(app.lat), Number(app.lng)] : null;
       if (!(await confirmFarPick('公司', app.company || '该公司', prev, lat, lng))) {
         if (targetLine) targetLine.textContent = '已取消，位置未变';
         return;
@@ -1438,7 +1480,7 @@
         place: near ? near.cityKey : '',
         lat: Number(lat.toFixed(6)), lng: Number(lng.toFixed(6)), source: 'map'
       };
-      await saveOrigin(o);
+      await saveOrigin(o, ctx && ctx.userId);
       UI.toast('出发地已设为' + where + '（' + lat.toFixed(4) + ', ' + lng.toFixed(4) + '）' +
         (prev && isFinite(km) ? '，距原位置 ' + Math.round(km) + ' km' : ''), 'ok');
     }
@@ -1452,7 +1494,7 @@
   // 候选来自本地离线索引（PlaceSearch：2820 所学校 + 全国城市/区县 + 34 省级），
   // 搜索结果带坐标，选中即存；更精确的位置走地图点选（在地图区块里点）。
   async function openOriginDialog(host, ctx) {
-    const cur = (await loadOrigin()) || (await deriveOriginFromProfile(ctx)) || {};
+    const cur = (await loadOrigin(false, ctx && ctx.userId)) || (await deriveOriginFromProfile(ctx)) || {};
     const data = await placeSearchModal({
       title: '设置出发地',
       current: cur,
@@ -1466,7 +1508,7 @@
       lat: data.lat, lng: data.lng,
       source: 'search',
       level: data.level || 'city'
-    });
+    }, ctx && ctx.userId);
     UI.toast('出发地已保存：' + label, 'ok');
     if (ctx.onChanged) await ctx.onChanged();
   }
@@ -1596,7 +1638,7 @@
       lng: data.lng,
       placeSource: 'search'
     };
-    if (!isFinite(patch.lat) || !isFinite(patch.lng)) {
+    if (!hasValidCoords(patch.lat, patch.lng)) {
       UI.toast('选中的地点没有坐标，请换一个', 'err');
       return;
     }
@@ -1625,6 +1667,7 @@
 
   window.MapView = {
     render: render,
+    destroy: destroyActiveMap,
     distanceRows: distanceRows,
     distanceSummary: distanceSummary,
     resolveAppCoords: resolveAppCoords,
@@ -1635,6 +1678,7 @@
       zoomAroundCenter: zoomAroundCenter,
       panCenterByPixels: panCenterByPixels,
       clampZoom: clampZoom,
+      pinchZoom: pinchZoom,
       metersPerPixel: metersPerPixel,
       niceScaleBar: niceScaleBar,
       fmtMeters: fmtMeters,

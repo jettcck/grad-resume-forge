@@ -44,6 +44,16 @@ for (const f of ['city-geo.js', 'geo.js', 'map-view.js']) {
 const Geo = sandbox.window.Geo;
 const I = sandbox.window.MapView && sandbox.window.MapView._internal;
 assert(!!I && typeof I.zoomAroundCenter === 'function', '地图交互数学已导出（_internal）');
+assert(typeof I.pinchZoom === 'function', '双指捏合缩放数学已导出（pinchZoom）');
+near(I.pinchZoom(12, 2, 3, 18), 13, 1e-9, '双指距离翻倍对应缩放 +1 级（对数关系，不是 12*2）');
+near(I.pinchZoom(12, 0.5, 3, 18), 11, 1e-9, '双指距离减半对应缩放 -1 级');
+near(I.pinchZoom(12, 1, 3, 18), 12, 1e-9, '双指距离不变对应缩放不变');
+{
+  const rNull = sandbox.window.MapView.resolveAppCoords({ lat: null, lng: null, place: '杭州·西湖区' });
+  assert(rNull && rNull.coords[0] > 29 && rNull.coords[1] > 119, 'lat/lng 为 null 时回退文本解析，不误判为 (0,0)');
+  const rEmpty = sandbox.window.MapView.resolveAppCoords({ lat: '', lng: '', place: '北京·朝阳区' });
+  assert(rEmpty && rEmpty.coords[0] > 39 && rEmpty.coords[1] > 116, 'lat/lng 为空串时回退文本解析，不误判为 (0,0)');
+}
 
 const W = 768, H = 420;
 
