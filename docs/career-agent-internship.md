@@ -1,6 +1,6 @@
 # 技术岗 Agent 开发实习 · 求职优化建议
 
-> 基于 `grad-resume-forge`（简历锻造炉）v1.15.2 的真实代码与实测数据撰写。
+> 基于 `grad-resume-forge`（简历锻造炉）v1.15.4 的真实代码与实测数据撰写。
 > 所有数字的唯一来源是 [`benchmarks/baseline.json`](../benchmarks/baseline.json)（`npm run baseline:full` 重算）；
 > 文档与它不一致时 `npm test` 会失败（`test-docs-consistency.js`）。
 > 初版：2026-10-22 · 真实模型数据同步：2026-11-02 · 修复回归：2026-11-03
