@@ -2020,6 +2020,9 @@ const GH_REPO = (function () {
 function friendlyUpdaterError(raw: string): string {
   const msg = String(raw || '');
   const firstLine = msg.split('\n')[0]!.slice(0, 140);
+  if (/404|not found/i.test(msg)) {
+    return '最新版本安装包尚未上传完成（缺少 latest.yml），请稍后再试或前往 GitHub Releases 页面查看';
+  }
   if (/error code: 1000|cloudflare|403/i.test(msg)) {
     return '镜像服务拒绝了请求（可能是限流或镜像不支持 latest/download 路径）。可换一个镜像前缀，或清空镜像直连 GitHub';
   }
@@ -2038,7 +2041,7 @@ ipcMain.handle('updater:check', async () => {
     await autoUpdater.checkForUpdates();
     return ok({ checking: true });
   } catch (err) {
-    return fail((err as Error).message);
+    return fail(friendlyUpdaterError(err && (err as Error).message ? (err as Error).message : String(err)));
   }
 });
 

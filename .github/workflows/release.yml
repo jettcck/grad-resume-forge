@@ -8,7 +8,7 @@ on:
 jobs:
   release:
     strategy:
-      fail-fast: false
+      fail-fast: true
       # 串行：两个平台都要往同一个 Release 上传资产，并行会有竞态
       max-parallel: 1
       matrix:
