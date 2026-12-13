@@ -1347,3 +1347,87 @@ function finalizeAgentic(ctx: AgentCtx): {
     evidenceSources: accepted.map((a) => ({ id: a.id, sources: (a.evidence || []).map((s) => ({ sourceId: s.sourceId, digest: s.digest })) })) };
 }
 
+// ============================================================
+//  改写前后语义 Diff（保全数字 / 剔除套话 / 新增 JD 关键词 / 差异片段）
+// ============================================================
+export interface SemanticDiffSegment {
+  type: 'equal' | 'removed' | 'added';
+  text: string;
+}
+
+export interface SemanticDiffResult {
+  preservedNumbers: string[];
+  removedCliches: string[];
+  addedKeywords: string[];
+  charDelta: number;
+  segments: SemanticDiffSegment[];
+}
+
+export function computeSemanticDiff(original: string, rewritten: string, jdText = ''): SemanticDiffResult {
+  const before = engine._clean(original);
+  const after = engine._clean(rewritten);
+
+  // 1. 保全的量化数字
+  const numRe = /[+\-−]?\d+(?:[.,]\d+)?\s*(?:%|‰|万|亿|千|百|k|K|w|W|ms|MS|s|S|秒|分钟|小时|天|周|月|年|人|次|个|条|倍|元|美元|GB|MB|KB|TB|QPS|qps|G|M)?/g;
+  const beforeNums = Array.from(new Set((before.match(numRe) || []).map((s) => s.replace(/\s+/g, ''))));
+  const afterNumSet = new Set((after.match(numRe) || []).map((s) => s.replace(/\s+/g, '')));
+  const preservedNumbers = beforeNums.filter((n) => afterNumSet.has(n));
+
+  // 2. 被剔除的 AI 套话
+  const beforeCliches = (engine.auditAiFlavor(before).issues || [])
+    .map((i) => {
+      const rec = i as unknown as { type?: string; word?: string; msg?: string };
+      return rec.word || rec.msg || '';
+    })
+    .filter(Boolean);
+  const afterAuditText = after.toLowerCase();
+  const removedCliches = Array.from(new Set(
+    beforeCliches.filter((c) => !afterAuditText.includes(c.toLowerCase()))
+  ));
+
+  // 3. 新增命中的 JD 关键词
+  let addedKeywords: string[] = [];
+  if (jdText && jdText.trim()) {
+    const beforeHit = new Set(engine.matchJd({ summary: before, skills: [], projects: [], internships: [] }, jdText).hit.map((h) => h.label));
+    const afterHit = engine.matchJd({ summary: after, skills: [], projects: [], internships: [] }, jdText).hit.map((h) => h.label);
+    addedKeywords = Array.from(new Set(afterHit.filter((k) => !beforeHit.has(k))));
+  }
+
+  // 4. 前后缀公共段切分（轻量无依赖 Diff，适合简历单行并排高亮）
+  let prefix = 0;
+  const minLen = Math.min(before.length, after.length);
+  while (prefix < minLen && before[prefix] === after[prefix]) prefix++;
+  let suffix = 0;
+  while (
+    suffix < minLen - prefix &&
+    before[before.length - 1 - suffix] === after[after.length - 1 - suffix]
+  ) {
+    suffix++;
+  }
+  const segments: SemanticDiffSegment[] = [];
+  if (prefix > 0) segments.push({ type: 'equal', text: before.slice(0, prefix) });
+  const rem = before.slice(prefix, before.length - suffix);
+  const add = after.slice(prefix, after.length - suffix);
+  if (rem) segments.push({ type: 'removed', text: rem });
+  if (add) segments.push({ type: 'added', text: add });
+  if (suffix > 0) segments.push({ type: 'equal', text: before.slice(before.length - suffix) });
+
+  return {
+    preservedNumbers,
+    removedCliches,
+    addedKeywords,
+    charDelta: after.length - before.length,
+    segments
+  };
+}
+
+export function buildTailoredVersionLabel(company: string, role: string): string {
+  const c = engine._clean(company);
+  const r = engine._clean(role);
+  if (c && r) return `${c} · ${r} 定制版`;
+  if (c) return `${c} 定制版`;
+  if (r) return `${r} 定制版`;
+  return '岗位定制版';
+}
+
+

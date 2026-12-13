@@ -232,3 +232,250 @@ export function prepareInterview(profile: Partial<Profile>, opts?: { company?: s
     sources: Array.from(new Set([...intro60.sources, ...(best ? [best.kind + '：' + best.name] : [])]))
   };
 }
+
+// ============================================================
+//  多轮有状态模拟面试官 Agent（项目深挖 → JD 薄弱点追问 → STAR 评分 → 复盘报告）
+// ============================================================
+export type MockStage = 'project_deep_dive' | 'jd_probe' | 'behavioral';
+
+export interface MockQuestion {
+  round: number;
+  stage: MockStage;
+  question: string;
+  focus: string;
+  keywords: string[];
+  source?: string;
+}
+
+export interface MockRubricScore {
+  starStructure: number;
+  quantification: number;
+  relevance: number;
+  clarity: number;
+  total: number;
+}
+
+export interface MockInterviewTurn {
+  round: number;
+  stage: MockStage;
+  question: string;
+  answer: string;
+  score: MockRubricScore;
+  strengths: string[];
+  improvements: string[];
+  followUpHint: string;
+}
+
+export interface MockInterviewDebrief {
+  overallScore: number;
+  dimensionAverages: {
+    starStructure: number;
+    quantification: number;
+    relevance: number;
+    clarity: number;
+  };
+  topStrengths: string[];
+  priorityImprovements: string[];
+  summary: string;
+}
+
+export interface MockInterviewSession {
+  id: string;
+  domain: Domain;
+  targetRole: string;
+  status: 'IN_PROGRESS' | 'COMPLETED';
+  currentRound: number;
+  maxRounds: number;
+  questions: MockQuestion[];
+  turns: MockInterviewTurn[];
+  currentQuestion: MockQuestion | null;
+  debrief?: MockInterviewDebrief;
+}
+
+export function createMockInterviewSession(
+  profile: Partial<Profile>,
+  opts?: { jdText?: string; maxRounds?: number }
+): MockInterviewSession {
+  const p = profile || {};
+  const targetRole = engine._clean(p.targetRole) || '目标岗位';
+  const jdText = engine._clean(opts && opts.jdText);
+  const domain = engine.detectDomain(targetRole + ' ' + jdText + ' ' + (p.skills || '') + ' ' + (p.summary || ''));
+  const maxRounds = Math.max(2, Math.min(6, Math.floor((opts && opts.maxRounds) || 4)));
+
+  const stories = pickStories(p, domain, targetRole);
+  const jdMatch = jdText
+    ? engine.matchJd({
+        summary: [p.summary || '', ...stories.map((s) => s.bullet)].filter(Boolean).join(' '),
+        skills: pickSkills(p, domain, 20),
+        projects: [],
+        internships: []
+      }, jdText)
+    : null;
+  const domainQs = DOMAIN_QUESTIONS[domain] || DOMAIN_QUESTIONS.general;
+
+  const questions: MockQuestion[] = [];
+
+  // 1. 项目/实习深挖题（最多 2 题）
+  stories.slice(0, Math.min(2, maxRounds - 1)).forEach((st) => {
+    questions.push({
+      round: questions.length + 1,
+      stage: 'project_deep_dive',
+      question: `请结合你的${st.kind}「${st.name}」，详细讲一下你是如何做到「${st.bullet}」的？当时遇到最大的技术/业务难点是什么，为什么选择这个方案？`,
+      focus: '项目深挖 + STAR 落地细节 + 方案权衡',
+      keywords: [st.name, st.role].filter(Boolean),
+      source: `${st.kind}：${st.name}`
+    });
+  });
+
+  // 2. JD 缺失或核心技能追问
+  if (questions.length < maxRounds && jdMatch && jdMatch.missing.length) {
+    const missingNames = jdMatch.missing
+      .map((m) => (m as unknown as { skill?: string }).skill || '')
+      .filter(Boolean);
+    const gap = missingNames.slice(0, 2).join(' / ');
+    questions.push({
+      round: questions.length + 1,
+      stage: 'jd_probe',
+      question: `目标岗位 JD 重点要求「${gap}」，但你的简历里体现较少。请谈谈你对这项技术的理解，或者分享一个你快速补齐陌生技术栈的实战案例。`,
+      focus: `JD 缺口补齐（${gap}）`,
+      keywords: missingNames.slice(0, 3)
+    });
+  }
+
+  // 3. 领域高频题补齐
+  for (const dq of domainQs) {
+    if (questions.length >= maxRounds) break;
+    questions.push({
+      round: questions.length + 1,
+      stage: 'jd_probe',
+      question: dq.q,
+      focus: '专业基础与工程实践',
+      keywords: [domain, targetRole].filter(Boolean)
+    });
+  }
+
+  // 4. 通用行为题兜底
+  for (const gq of GENERAL_QUESTIONS) {
+    if (questions.length >= maxRounds) break;
+    questions.push({
+      round: questions.length + 1,
+      stage: 'behavioral',
+      question: gq.q,
+      focus: '综合素质与复盘能力',
+      keywords: []
+    });
+  }
+
+  return {
+    id: 'mock-' + Date.now().toString(36),
+    domain,
+    targetRole,
+    status: 'IN_PROGRESS',
+    currentRound: 0,
+    maxRounds: questions.length,
+    questions,
+    turns: [],
+    currentQuestion: questions[0] || null
+  };
+}
+
+export function evaluateMockAnswer(
+  session: MockInterviewSession,
+  answerText: string
+): {
+  session: MockInterviewSession;
+  turn: MockInterviewTurn;
+  nextQuestion: MockQuestion | null;
+  debrief?: MockInterviewDebrief;
+} {
+  if (session.status === 'COMPLETED' || !session.currentQuestion) {
+    throw new Error('模拟面试已结束');
+  }
+  const answer = engine._clean(answerText);
+  if (!answer) {
+    throw new Error('回答内容不能为空');
+  }
+
+  const q = session.currentQuestion;
+  const hasSituation = /背景|当时|需求|业务|场景|遇到|面临|问题/.test(answer);
+  const hasAction = /设计|实现|优化|重构|采用|通过|排查|定位|拆解|搭建|推进/.test(answer);
+  const hasResult = /提升|降低|减少|缩短|增长|达成|最终|结果|上线|解决/.test(answer);
+  const starHits = [hasSituation, hasAction, hasResult].filter(Boolean).length;
+  const starStructure = Math.min(25, 7 + starHits * 6 + (answer.length >= 60 ? 2 : 0));
+
+  const hasNum = /\d/.test(answer) && engine.hasMetric(answer);
+  const quantification = hasNum ? 25 : (answer.length >= 80 ? 12 : 8);
+
+  const lower = answer.toLowerCase();
+  const kwHits = q.keywords.filter((k) => k && lower.includes(k.toLowerCase())).length;
+  const relevance = q.keywords.length
+    ? Math.min(25, 13 + Math.round((kwHits / q.keywords.length) * 12))
+    : (answer.length >= 50 ? 21 : 15);
+
+  const audit = engine.auditAiFlavor(answer);
+  const clarity = Math.max(8, Math.min(25, Math.round((audit.score / 100) * 25)));
+  const total = starStructure + quantification + relevance + clarity;
+
+  const strengths: string[] = [];
+  const improvements: string[] = [];
+  if (starHits >= 2) strengths.push('回答具备清晰的背景-行动-结果脉络');
+  else improvements.push('建议按 STAR 结构补充「背景难点 → 个人动作 → 最终结果」');
+
+  if (hasNum) strengths.push('包含具体量化数据，说服力较强');
+  else improvements.push('缺少量化指标（如耗时、QPS、转化率、人数等），建议补充具体数字');
+
+  if (clarity >= 20) strengths.push('表达具体克制，较少空洞套话');
+  else improvements.push('存在套话或表达偏泛，建议删去虚词、直接陈述具体动作');
+
+  const followUpHint = !hasNum
+    ? '追问建议：如果面试官继续问「你这个优化具体带来了多少量化收益？」，请提前准备前后对比数据。'
+    : '追问建议：可以进一步准备「如果重做一次，有哪些架构或权衡会不一样？」。';
+
+  const turn: MockInterviewTurn = {
+    round: q.round,
+    stage: q.stage,
+    question: q.question,
+    answer,
+    score: { starStructure, quantification, relevance, clarity, total },
+    strengths,
+    improvements,
+    followUpHint
+  };
+
+  const nextTurns = [...session.turns, turn];
+  const nextRound = session.currentRound + 1;
+  const done = nextRound >= session.questions.length;
+  const nextQuestion = done ? null : session.questions[nextRound]!;
+
+  let debrief: MockInterviewDebrief | undefined;
+  if (done) {
+    const avg = (fn: (t: MockInterviewTurn) => number) =>
+      Math.round(nextTurns.reduce((s, t) => s + fn(t), 0) / nextTurns.length);
+    const dimensionAverages = {
+      starStructure: avg((t) => t.score.starStructure),
+      quantification: avg((t) => t.score.quantification),
+      relevance: avg((t) => t.score.relevance),
+      clarity: avg((t) => t.score.clarity)
+    };
+    const overallScore = avg((t) => t.score.total);
+    const topStrengths = Array.from(new Set(nextTurns.flatMap((t) => t.strengths))).slice(0, 3);
+    const priorityImprovements = Array.from(new Set(nextTurns.flatMap((t) => t.improvements))).slice(0, 3);
+    const summary = overallScore >= 80
+      ? `整体表现优秀（${overallScore} 分），项目细节与量化表达扎实，重点打磨追问深度即可。`
+      : overallScore >= 65
+        ? `整体表现良好（${overallScore} 分），建议重点补强量化数据与 STAR 闭环。`
+        : `当前得分 ${overallScore} 分，建议先按复盘清单逐条补齐具体动作与量化结果后再练一轮。`;
+    debrief = { overallScore, dimensionAverages, topStrengths, priorityImprovements, summary };
+  }
+
+  const updated: MockInterviewSession = {
+    ...session,
+    status: done ? 'COMPLETED' : 'IN_PROGRESS',
+    currentRound: nextRound,
+    turns: nextTurns,
+    currentQuestion: nextQuestion,
+    debrief
+  };
+
+  return { session: updated, turn, nextQuestion, debrief };
+}

@@ -5,7 +5,9 @@
 //  重点守两条：① 绝不编造用户没写过的内容（数字/经历）
 //             ② 题库必须覆盖全部方向，且每题有考察点与框架
 // ============================================================
-const { prepareInterview, buildSelfIntro } = require('./dist/main/interview');
+const {
+  prepareInterview, buildSelfIntro, createMockInterviewSession, evaluateMockAnswer
+} = require('./dist/main/interview');
 const {
   GENERAL_QUESTIONS, DOMAIN_QUESTIONS, OPEN_QUESTION_TEMPLATES, QUESTIONS_TO_ASK
 } = require('./dist/main/interview-bank');
@@ -95,5 +97,31 @@ assert(!/llm-client|createLlmClient|llm\.chat|fetch\(/.test(src),
   '面试模块不依赖任何模型或网络（纯本地计算）');
 const bankSrc = require('fs').readFileSync(require('path').join(__dirname, 'src', 'main', 'interview-bank.ts'), 'utf8');
 assert(!/llm-client|createLlmClient|fetch\(/.test(bankSrc), '题库是纯数据，不依赖模型或网络');
+
+// ---------- 5) 多轮有状态模拟面试官 Agent ----------
+let mock = createMockInterviewSession(TECH, {
+  jdText: '后端开发工程师，熟悉 Java、Spring Boot、Redis、Kubernetes',
+  maxRounds: 3
+});
+assert(mock.status === 'IN_PROGRESS', '模拟面试初始状态为 IN_PROGRESS');
+assert(mock.questions.length === 3, '模拟面试按 maxRounds 生成 3 轮题目');
+assert(mock.questions[0].stage === 'project_deep_dive', '第 1 题为项目深挖');
+assert(mock.questions[0].question.includes('简历锻造炉'), '项目深挖题引用了候选人真实项目名');
+assert(mock.questions.some((q) => q.stage === 'jd_probe'), '包含 JD 薄弱点/专业追问题');
+
+const step1 = evaluateMockAnswer(mock, '当时遇到热点缓存击穿导致接口延迟飙升，我采用互斥锁与多级缓存重构查询链路，最终将 P99 耗时降低 40%，QPS 提升至 3000。');
+assert(step1.turn.score.quantification === 25, '含具体量化数据的回答量化分拿满 25');
+assert(step1.turn.score.total >= 75, '结构完整且有量化的回答总分 ≥75（实得 ' + step1.turn.score.total + '）');
+assert(step1.session.currentRound === 1 && step1.session.status === 'IN_PROGRESS', '第 1 轮后推进到第 2 轮');
+
+const step2 = evaluateMockAnswer(step1.session, '具备扎实的编程基础，全面赋能业务增长，熟悉相关概念。');
+assert(step2.turn.score.quantification < 25, '无量化数据的回答量化分被扣减');
+assert(step2.turn.improvements.length >= 1, '无量化/含套话的回答给出具体改进建议');
+
+const step3 = evaluateMockAnswer(step2.session, '面对高并发场景，我通过压测定位瓶颈并引入异步队列，将峰值处理能力提升 2 倍。');
+assert(step3.session.status === 'COMPLETED', '最后一轮回答后会话进入 COMPLETED');
+assert(step3.nextQuestion === null, '完成后 nextQuestion 为 null');
+assert(step3.debrief && typeof step3.debrief.overallScore === 'number', '完成后生成结构化复盘报告');
+assert(step3.debrief.summary.length > 0, '复盘报告包含可读总结');
 
 console.log('\n面试准备自测完成:', pass, 'passed,', failCnt, 'failed | exitCode =', process.exitCode || 0);

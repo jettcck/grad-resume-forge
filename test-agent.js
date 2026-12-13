@@ -992,6 +992,19 @@ assert(v7.rejected.length === 1 && /评分下降/.test(v7.rejected[0].reason), '
     } finally {
       fallbackSrv.close();
     }
+
+    // ---------- 语义 Diff 与岗位定制版本命名 ----------
+    const diff = agent.computeSemanticDiff(
+      '具备扎实的编程基础，参与接口优化，延迟降低 40%',
+      '重构 Redis 缓存架构，接口延迟降低 40%',
+      '招聘后端开发，熟悉 Redis、高并发'
+    );
+    assert(diff.preservedNumbers.includes('40%'), 'computeSemanticDiff 识别保全数字 40%');
+    assert(diff.addedKeywords.some((k) => /redis/i.test(k)), 'computeSemanticDiff 识别新增 JD 关键词 Redis');
+    assert(diff.segments.some((s) => s.type === 'removed') && diff.segments.some((s) => s.type === 'added'),
+      'computeSemanticDiff 生成 removed/added 差异片段');
+    assert(agent.buildTailoredVersionLabel('字节跳动', 'Agent 开发实习生') === '字节跳动 · Agent 开发实习生 定制版',
+      'buildTailoredVersionLabel 生成规范的岗位定制版名称');
   }
 
   console.log('\nAgent 自测完成:', pass, 'passed,', failCnt, 'failed | exitCode =', process.exitCode || 0);
