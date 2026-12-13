@@ -68,6 +68,22 @@ class RewriteResponse(BaseModel):
     rejected: int
 
 
+class AgentRunRequest(BaseModel):
+    bullets: list[Bullet] = Field(min_length=1, max_length=20)
+    job_description: str = Field(default="", max_length=4000)
+    max_chars: int = Field(default=60, ge=20, le=200)
+    max_rounds: int = Field(default=2, ge=1, le=3)
+    top_k: int = Field(default=3, ge=0, le=10)
+    domain: str | None = Field(default=None, max_length=32)
+
+    @field_validator("bullets")
+    @classmethod
+    def _unique_ids(cls, value: list[Bullet]) -> list[Bullet]:
+        if len({bullet.id for bullet in value}) != len(value):
+            raise ValueError("bullets 的 id 必须唯一")
+        return value
+
+
 class KnowledgeQuery(BaseModel):
     query: str = Field(min_length=1, max_length=200)
     top_k: int = Field(default=5, ge=1, le=20)

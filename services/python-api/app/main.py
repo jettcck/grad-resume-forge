@@ -21,7 +21,7 @@ from .logging_setup import configure_logging, get_logger
 from .metrics import Metrics
 from .middleware import RateLimitMiddleware, RequestContextMiddleware
 from .retrieval import Bm25Index, Doc, load_corpus
-from .routers import health, knowledge, meta, rewrite
+from .routers import agent, health, knowledge, meta, rewrite
 
 logger = get_logger("resume_api.app")
 
@@ -71,6 +71,7 @@ def create_app(
         description=(
             "面向简历改写与题库检索的异步 HTTP 服务。\n\n"
             "- `POST /v1/rewrite/bullets`：调用 OpenAI 兼容端点改写要点，并做数字保全校验\n"
+            "- `POST /v1/agent/run`：SSE 流式 Agent Loop（BM25 检索 → 改写 → 门控 → 自动重试）\n"
             "- `POST /v1/knowledge/search`：BM25 检索题库，可按 domain 过滤\n"
             "- `/healthz` 存活、`/readyz` 就绪、`/metrics` 进程内指标\n"
         ),
@@ -85,6 +86,7 @@ def create_app(
     app.include_router(meta.router)
     app.include_router(knowledge.router)
     app.include_router(rewrite.router)
+    app.include_router(agent.router)
 
     @app.exception_handler(Exception)
     async def unhandled(request: Request, exc: Exception) -> JSONResponse:  # pragma: no cover

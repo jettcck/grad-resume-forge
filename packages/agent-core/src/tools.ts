@@ -6,8 +6,9 @@
 // 几个刻意的取舍：
 //  1) 只有幂等工具才自动重试。非幂等的写操作重试可能造成重复写入（同一段改写被应用两次），
 //     宁可失败让上层决定，也不默默重试。
-//  2) 超时用 Promise.race 实现：底层执行函数无法被真正打断（JS 里没有抢占），
-//     但调用方会立刻拿到 timeout，不会卡住整个运行。这点在文档里写清楚，不假装能 kill。
+//  2) 超时与取消采用 AbortController + Promise.race 双保险：每次尝试创建独立
+//     AbortController（与父级运行 signal 级联），超时或外部取消时触发 signal 通知底层
+//     请求/子进程真正中止；对尚未消费 signal 的旧工具，Promise.race 仍保证调用方不卡死。
 //  3) 入参校验是运行时的：TypeScript 类型在运行时不存在，模型给什么都有可能。
 //  4) 预算在每次调用前检查，超了返回 budget 错误而不是抛异常，让模型有机会收工。
 import {
@@ -201,7 +202,7 @@ export class ToolRegistry {
     return null;
   }
 
-  async call(name: string, args: unknown, ctx: unknown, stepId: number): Promise<ToolOutcome> {
+  async call(name: string, args: unknown, ctx: unknown, stepId: number, signal?: AbortSignal): Promise<ToolOutcome> {
     const startedAt = this.now();
     const baseMeta: ToolMeta = { attempts: 0, latencyMs: 0, idempotentHit: false };
     const spec = this.specs.get(name);
@@ -274,6 +275,11 @@ export class ToolRegistry {
     let lastErrorType: ToolErrorType = 'runtime';
 
     while (attempt < maxAttempts) {
+      if (signal?.aborted) {
+        lastError = '工具调用已取消';
+        lastErrorType = 'runtime';
+        break;
+      }
       const exhausted = this.budgetError();
       if (exhausted) {
         lastError = exhausted.error;
@@ -285,7 +291,7 @@ export class ToolRegistry {
       this.opts.usage.toolCalls++;
       const attemptStart = this.now();
       try {
-        const data = await this.withTimeout(spec, args, ctx);
+        const data = await this.withTimeout(spec, args, ctx, signal);
         const latencyMs = this.now() - startedAt;
         const meta: ToolMeta = { attempts: attempt, latencyMs, idempotentHit: false };
         if (cacheResult) this.idempotentCache.set(cacheKey, data);
@@ -301,6 +307,7 @@ export class ToolRegistry {
         const message = err instanceof Error ? err.message : String(err);
         lastError = message;
         lastErrorType = /超时|timeout/i.test(message) ? 'timeout' : 'runtime';
+        if (signal?.aborted) break;
         const exhausted = this.budgetError();
         if (exhausted) {
           lastError = exhausted.error;
@@ -310,7 +317,7 @@ export class ToolRegistry {
         // 非幂等工具不重试：重复执行可能造成重复写入
         const willRetry = spec.idempotent && attempt < maxAttempts && this.now() - attemptStart < spec.timeoutMs;
         if (!willRetry) break;
-        await this.sleep(Math.min(50 * attempt, 200));
+        await this.sleep(Math.min(50 * attempt, 200), signal);
       }
     }
 
@@ -324,24 +331,49 @@ export class ToolRegistry {
     return { ok: false, error: lastError, errorType: lastErrorType, meta };
   }
 
-  private async withTimeout(spec: ToolSpec, args: unknown, ctx: unknown): Promise<unknown> {
+  private async withTimeout(spec: ToolSpec, args: unknown, ctx: unknown, externalSignal?: AbortSignal): Promise<unknown> {
     let timer: ReturnType<typeof setTimeout> | null = null;
-    const timeoutMs = Math.min(spec.timeoutMs, this.opts.budget.maxDurationMs - this.opts.usage.ms);
+    const timeoutMs = Math.max(1, Math.min(spec.timeoutMs, this.opts.budget.maxDurationMs - this.opts.usage.ms));
+    const attemptCtrl = new AbortController();
+    const cancelErr = (): Error => Object.assign(new Error('工具 ' + spec.name + ' 已取消'), { name: 'AbortError' });
+    const onExternalAbort = (): void => { attemptCtrl.abort(cancelErr()); };
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        attemptCtrl.abort(cancelErr());
+        throw cancelErr();
+      }
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
     try {
       return await Promise.race([
-        Promise.resolve(spec.execute(args as Record<string, unknown>, ctx)),
+        Promise.resolve().then(() => spec.execute(args as Record<string, unknown>, ctx, attemptCtrl.signal)),
         new Promise((_resolve, reject) => {
-          timer = setTimeout(() => reject(new Error('工具 ' + spec.name + ' 超时（' + timeoutMs + 'ms）')), timeoutMs);
+          const onAbort = (): void => reject(attemptCtrl.signal.reason || cancelErr());
+          attemptCtrl.signal.addEventListener('abort', onAbort, { once: true });
+          timer = setTimeout(() => {
+            const err = new Error('工具 ' + spec.name + ' 超时（' + timeoutMs + 'ms）');
+            attemptCtrl.abort(err);
+            reject(err);
+          }, timeoutMs);
         })
       ]);
     } finally {
       if (timer) clearTimeout(timer);
+      if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort);
     }
   }
 
-  private sleep(ms: number): Promise<void> {
+  private sleep(ms: number, signal?: AbortSignal): Promise<void> {
     // 测试里 now 是注入的假时钟时，不真的等
-    if (this.opts.now) return Promise.resolve();
-    return new Promise((resolve) => setTimeout(resolve, ms));
+    if (this.opts.now || signal?.aborted) return Promise.resolve();
+    return new Promise((resolve) => {
+      const done = (): void => {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', done);
+        resolve();
+      };
+      const timer = setTimeout(done, ms);
+      signal?.addEventListener('abort', done, { once: true });
+    });
   }
 }

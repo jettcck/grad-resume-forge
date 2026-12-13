@@ -1103,7 +1103,10 @@ export async function agenticLoop(profile: Partial<Profile>, jdText: string, opt
       maxRetries: policy.maxRetries,
       idempotent: policy.idempotent,
       cacheResult: policy.cacheResult,
-      execute: async (args: Record<string, unknown>) => Promise.resolve(t.run(args, ctx))
+      execute: async (args: Record<string, unknown>, _ctx?: unknown, signal?: AbortSignal) => {
+        if (signal?.aborted) throw Object.assign(new Error('工具 ' + t.name + ' 已取消'), { name: 'AbortError' });
+        return Promise.resolve(t.run(args, ctx));
+      }
     };
   });
 

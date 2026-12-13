@@ -113,9 +113,14 @@ export function createOllamaClient(config: Partial<LlmConfig> | undefined): LlmC
           const usage = normalizeUsage(r);
           if (usage) o.onUsage?.(usage);
           if (tools) {
-            const toolCalls = normalizeToolCalls(msg.tool_calls);
+            let toolCalls = normalizeToolCalls(msg.tool_calls);
+            let rawToolCalls = msg.tool_calls || [];
+            if (!toolCalls.length && content) {
+              toolCalls = extractTextToolCalls(content, toolNamesFromProtocol(tools));
+              if (toolCalls.length) rawToolCalls = toolCalls.map((c) => c.raw);
+            }
             // Ollama 的用量字段是 prompt_eval_count / eval_count
-            return { content: content || '', toolCalls, rawToolCalls: msg.tool_calls || [], usage };
+            return { content: content || '', toolCalls, rawToolCalls, usage };
           }
           if (!content) throw new Error('模型未返回内容');
           return content;
@@ -325,11 +330,16 @@ export function createOpenAiClient(config: Partial<LlmConfig> | undefined): LlmC
         if (tools) {
           const r = await res.json() as { choices?: Array<{ message?: { content?: string; tool_calls?: RawToolCall[] } }>; usage?: unknown };
           const msg = r.choices?.[0]?.message || {};
-          const toolCalls = normalizeToolCalls(msg.tool_calls);
+          let toolCalls = normalizeToolCalls(msg.tool_calls);
+          let rawToolCalls = msg.tool_calls || [];
+          if (!toolCalls.length && msg.content) {
+            toolCalls = extractTextToolCalls(msg.content, toolNamesFromProtocol(tools));
+            if (toolCalls.length) rawToolCalls = toolCalls.map((c) => c.raw);
+          }
           // usage 以前被直接丢掉，导致 Agent 的 token 预算永远读到 0
           const usage = normalizeUsage(r.usage);
           if (usage) o.onUsage?.(usage);
-          return { content: msg.content || '', toolCalls, rawToolCalls: msg.tool_calls || [], usage };
+          return { content: msg.content || '', toolCalls, rawToolCalls, usage };
         }
         const r = await res.json() as { choices?: Array<{ message?: { content?: string } }>; usage?: unknown };
         const usage = normalizeUsage(r.usage);
@@ -368,6 +378,93 @@ export function normalizeToolCalls(raw: RawToolCall[] | undefined): NormalizedTo
     }
     return { name: fn.name || '', args: args || {}, raw: tc };
   }).filter((c) => c.name);
+}
+
+function toolNamesFromProtocol(tools: Array<Record<string, unknown>> | null): Set<string> | undefined {
+  if (!tools || !tools.length) return undefined;
+  const names = new Set<string>();
+  for (const t of tools) {
+    if (!t || typeof t !== 'object') continue;
+    const fn = (t as { function?: { name?: string } }).function;
+    const name = (fn && typeof fn.name === 'string' && fn.name)
+      || (typeof (t as { name?: string }).name === 'string' ? (t as { name?: string }).name : '');
+    if (name) names.add(name);
+  }
+  return names.size ? names : undefined;
+}
+
+/**
+ * 文本态工具调用兜底解析：
+ * 小/中模型（如 qwen2.5:1.5b / qwen3:8b）在长上下文任务里常把 tool_calls 吐在 content 文本中
+ * （<tool_call>{...}</tool_call>、```json {...} ``` 或裸 JSON）。
+ * 仅在原生 tool_calls 为空时触发，且严格按工具白名单过滤，避免把普通文本误判为工具调用。
+ */
+export function extractTextToolCalls(content: string, allowedNames?: Set<string>): NormalizedToolCall[] {
+  if (!content || typeof content !== 'string') return [];
+  // 先去掉推理模型（如 Qwen3）的 <think>...</think> 思考段，避免里面的示例 JSON 被误解析
+  const cleaned = content.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+  if (!cleaned) return [];
+
+  const candidates: string[] = [];
+  // 1) <tool_call>...</tool_call> 或 <function_call>...</function_call>
+  const tagRe = /<(?:tool_call|function_call)\b[^>]*>([\s\S]*?)<\/(?:tool_call|function_call)>/gi;
+  let m: RegExpExecArray | null;
+  while ((m = tagRe.exec(cleaned)) !== null) {
+    if (m[1] && m[1].trim()) candidates.push(m[1].trim());
+  }
+  // 2) ```json ... ``` 或 ``` ... ```
+  if (!candidates.length) {
+    const fenceRe = /```(?:json)?\s*([\s\S]*?)```/gi;
+    while ((m = fenceRe.exec(cleaned)) !== null) {
+      if (m[1] && m[1].trim()) candidates.push(m[1].trim());
+    }
+  }
+  // 3) 整段就是裸 JSON 对象或数组
+  if (!candidates.length && (cleaned.startsWith('{') || cleaned.startsWith('['))) {
+    candidates.push(cleaned);
+  }
+
+  const out: NormalizedToolCall[] = [];
+  const acceptObj = (obj: unknown): void => {
+    if (!obj || typeof obj !== 'object') return;
+    if (Array.isArray(obj)) {
+      obj.forEach(acceptObj);
+      return;
+    }
+    const rec = obj as Record<string, unknown>;
+    const fnObj = rec.function && typeof rec.function === 'object' ? (rec.function as Record<string, unknown>) : null;
+    const rawName = (fnObj && typeof fnObj.name === 'string' && fnObj.name)
+      || (typeof rec.name === 'string' && rec.name)
+      || (typeof rec.tool === 'string' && rec.tool)
+      || '';
+    const name = rawName.trim();
+    if (!name) return;
+    if (allowedNames && !allowedNames.has(name)) return;
+    let rawArgs: unknown = fnObj
+      ? (fnObj.arguments ?? fnObj.args ?? fnObj.parameters)
+      : (rec.arguments ?? rec.args ?? rec.parameters);
+    if (typeof rawArgs === 'string') {
+      try { rawArgs = JSON.parse(rawArgs); } catch (_) { rawArgs = {}; }
+    }
+    const args = (rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs))
+      ? (rawArgs as Record<string, unknown>)
+      : {};
+    const raw: RawToolCall = {
+      id: 'text_tc_' + (out.length + 1),
+      type: 'function',
+      function: { name, arguments: JSON.stringify(args) }
+    };
+    out.push({ name, args, raw });
+  };
+
+  for (const snippet of candidates) {
+    try {
+      acceptObj(JSON.parse(snippet));
+    } catch (_) {
+      /* 非合法 JSON，忽略 */
+    }
+  }
+  return out;
 }
 
 // ---------------- 分发器：按 provider 选择客户端 ----------------

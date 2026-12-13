@@ -467,6 +467,41 @@ function makeAdapter(opts) {
     retryReg.register(makeTool('flaky', { maxRetries: 1, behavior: () => { if (++attempts === 1) throw new Error('transient'); return 'ok'; } }).spec);
     const repaired = await retryReg.call('flaky', {}, undefined, 1);
     assert(repaired.ok && repaired.meta.attempts === 2 && retryUsage.retries === 1, '失败一次后成功，实际重试次数恰好为 1');
+
+    // ---------- AbortSignal 级联取消：超时与外部取消都必须真正通知工具 ----------
+    let timeoutToolSignal = null;
+    const abortReg = new core.ToolRegistry({ runId: 'abort-cascade', budget: core.DEFAULT_BUDGET, usage: core.emptyUsage() });
+    abortReg.register({
+      name: 'slow_io', description: 'slow', inputSchema: { type: 'object', properties: {} },
+      permission: 'readonly', timeoutMs: 25, maxRetries: 0, idempotent: true,
+      execute: (_args, _ctx, signal) => new Promise((_resolve, reject) => {
+        timeoutToolSignal = signal;
+        signal?.addEventListener('abort', () => reject(new Error('aborted-by-timeout')), { once: true });
+      })
+    });
+    const timedOutCall = await abortReg.call('slow_io', {}, undefined, 1);
+    assert(!timedOutCall.ok && timedOutCall.errorType === 'timeout' && timeoutToolSignal && timeoutToolSignal.aborted === true,
+      '单工具超时触发传给 execute 的 AbortSignal（真正通知底层中止）');
+
+    let cancelToolSignal = null;
+    let cancelExecutions = 0;
+    const extCtrl = new AbortController();
+    const cancelReg = new core.ToolRegistry({ runId: 'abort-external', budget: core.DEFAULT_BUDGET, usage: core.emptyUsage() });
+    cancelReg.register({
+      name: 'cancellable_io', description: 'cancellable', inputSchema: { type: 'object', properties: {} },
+      permission: 'readonly', timeoutMs: 5000, maxRetries: 2, idempotent: true,
+      execute: (_args, _ctx, signal) => new Promise((_resolve, reject) => {
+        cancelExecutions++;
+        cancelToolSignal = signal;
+        signal?.addEventListener('abort', () => reject(new Error('cancelled-by-parent')), { once: true });
+      })
+    });
+    const pendingCall = cancelReg.call('cancellable_io', {}, undefined, 1, extCtrl.signal);
+    await new Promise((r) => setTimeout(r, 15));
+    extCtrl.abort();
+    const cancelledCall = await pendingCall;
+    assert(!cancelledCall.ok && cancelToolSignal && cancelToolSignal.aborted === true && cancelExecutions === 1,
+      '外部取消级联到在途工具 AbortSignal 且不再重试（执行次数=' + cancelExecutions + '）');
   }
 
   console.log('\nAgent Runtime 自测完成:', pass, 'passed,', failCnt, 'failed | exitCode =', process.exitCode || 0);

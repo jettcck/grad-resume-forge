@@ -114,7 +114,8 @@ export interface ToolSpec<A = Record<string, unknown>, C = unknown> {
   idempotent: boolean;
   /** false 时每次重新执行；幂等重试仍可用，适合结果依赖可变上下文的工具。 */
   cacheResult?: boolean;
-  execute(args: A, ctx: C): Promise<unknown> | unknown;
+  /** 第三参数 signal 会在单工具超时或外部取消时触发，供工具中止底层请求/子进程 */
+  execute(args: A, ctx: C, signal?: AbortSignal): Promise<unknown> | unknown;
 }
 
 // ---------- 可观测性 ----------

@@ -246,7 +246,7 @@ export async function runAgentRuntime(opts: RuntimeOptions): Promise<RuntimeOutc
         }
 
         const outcome: ToolOutcome = await awaitWithSignal(
-          () => registry.call(call.name, call.args, undefined, i), controller.signal
+          () => registry.call(call.name, call.args, undefined, i, controller.signal), controller.signal
         );
         const latency = now() - t1;
         emit({

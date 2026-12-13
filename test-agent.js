@@ -948,5 +948,51 @@ assert(v7.rejected.length === 1 && /评分下降/.test(v7.rejected[0].reason), '
     } finally { usageServer.closeAllConnections(); await new Promise(resolve => usageServer.close(resolve)); }
   }
 
+  // ---------- 18) 文本态工具调用兜底解析（小/中模型容错） ----------
+  {
+    const { extractTextToolCalls } = require('./packages/llm-adapters/dist/index');
+    const allow = new Set(['analyze_jd', 'rewrite_bullets', 'submit_result']);
+
+    const qwenReply = '<think>我先分析 JD，示例 {"name":"fake_tool","arguments":{}}</think>\n' +
+      '<tool_call>{"name":"analyze_jd","arguments":{"focus":"backend"}}</tool_call>\n' +
+      '<tool_call>{"name":"submit_result","arguments":{}}</tool_call>';
+    const parsedQwen = extractTextToolCalls(qwenReply, allow);
+    assert(parsedQwen.length === 2 && parsedQwen[0].name === 'analyze_jd' && parsedQwen[0].args.focus === 'backend' && parsedQwen[1].name === 'submit_result',
+      'extractTextToolCalls 跳过 <think> 并解析多段 <tool_call>');
+
+    const fenced = '好的，开始改写：\n```json\n{"name":"rewrite_bullets","arguments":{"rewrites":[{"id":"p0-b0","text":"优化缓存命中率至 92%"}]}}\n```';
+    const parsedFence = extractTextToolCalls(fenced, allow);
+    assert(parsedFence.length === 1 && parsedFence[0].name === 'rewrite_bullets' && Array.isArray(parsedFence[0].args.rewrites),
+      'extractTextToolCalls 解析代码块 JSON 工具调用');
+
+    const nonWhitelist = '<tool_call>{"name":"rm_rf","arguments":{"path":"/"}}</tool_call>';
+    assert(extractTextToolCalls(nonWhitelist, allow).length === 0,
+      'extractTextToolCalls 严格拒绝不在白名单中的工具名');
+
+    // Ollama 客户端端到端兜底：原生 tool_calls 为空、content 含 <tool_call> 时应自动提取
+    const fallbackSrv = http.createServer((_req, res) => {
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({
+        message: {
+          content: '<tool_call>{"name":"analyze_jd","arguments":{}}</tool_call>',
+          tool_calls: []
+        },
+        prompt_eval_count: 10, eval_count: 5
+      }));
+    });
+    await new Promise((r) => fallbackSrv.listen(0, '127.0.0.1', r));
+    fallbackSrv.unref();
+    try {
+      const fbClient = createOllamaClient({ endpoint: 'http://127.0.0.1:' + fallbackSrv.address().port, timeout: 5000 });
+      const fbReply = await fbClient.chat([{ role: 'user', content: 'hi' }], {
+        tools: [{ type: 'function', function: { name: 'analyze_jd', parameters: { type: 'object', properties: {} } } }]
+      });
+      assert(fbReply && fbReply.toolCalls && fbReply.toolCalls.length === 1 && fbReply.toolCalls[0].name === 'analyze_jd' && fbReply.rawToolCalls.length === 1,
+        'Ollama 原生 tool_calls 为空时自动从文本 <tool_call> 兜底恢复');
+    } finally {
+      fallbackSrv.close();
+    }
+  }
+
   console.log('\nAgent 自测完成:', pass, 'passed,', failCnt, 'failed | exitCode =', process.exitCode || 0);
 })();
