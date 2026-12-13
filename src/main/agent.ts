@@ -992,13 +992,57 @@ export function buildAgentTools(ctx: AgentCtx): ToolSpec[] {
         const v = validateRewrites(ctx.items, list, ctx.profile, ctx.jd, ctx.evidence);
         v.accepted.forEach((a) => ctx.accepted.set(a.id, a));
         v.rejected.forEach((r) => ctx.rejected.push(r));
+        const itemMap = new Map<string, string>();
+        ctx.items.forEach((it) => {
+          if (it.kind === 'summary') {
+            itemMap.set('summary', it.lines[0] || '');
+            itemMap.set('summary-b0', it.lines[0] || '');
+          } else {
+            it.lines.forEach((line, idx) => itemMap.set(`${it.id}-b${idx}`, line));
+          }
+        });
+        const submittedMap = new Map(
+          list
+            .filter((r) => r && typeof r.id === 'string' && typeof r.text === 'string')
+            .map((r) => [engine._clean(r.id as string), String(r.text).trim()])
+        );
+        const prevMap = ((ctx as unknown as { _lastRejectedText?: Map<string, string> })._lastRejectedText
+          ||= new Map<string, string>());
+        let repeatedCount = 0;
+        const rejectedOut = v.rejected.map((r) => {
+          const submitted = submittedMap.get(r.id) || '';
+          const isRepeat = !!submitted && prevMap.get(r.id) === submitted;
+          if (isRepeat) repeatedCount++;
+          if (submitted) prevMap.set(r.id, submitted);
+          let fix = '请按 reason 修改后再提交';
+          if (/疑似编造技能|缺少本条经历证据/.test(r.reason)) {
+            fix = '删除被点名的技能词，仅保留原文或本条证据中出现的技术词';
+          } else if (/数字/.test(r.reason)) {
+            fix = '逐字保留原文中的全部数字、单位及前后对比关系（如 A→B）';
+          } else if (/含套话|空洞/.test(r.reason)) {
+            fix = '删除被点名的套话或空洞修饰，改用具体动词与量化结果';
+          } else if (/体检评分下降/.test(r.reason)) {
+            fix = '减少空洞词、保持精炼句式，避免比原文更冗长';
+          } else if (/过长|太长/.test(r.reason)) {
+            fix = '压缩字数至上限以内，同时保留全部数字';
+          }
+          return {
+            id: r.id,
+            reason: r.reason,
+            fix,
+            original: (itemMap.get(r.id) || '').slice(0, 100)
+          };
+        });
+        const hint = !v.rejected.length
+          ? '全部通过，可以提交结果'
+          : repeatedCount > 0
+            ? '警告：你提交了与上次完全相同的被拒文本，切勿原样重复！请严格按 rejected[].fix 与 original 修改后再提交'
+            : '被拒收的条目请严格按 rejected[].fix 与 original 修正后重新调用本工具';
         return {
           accepted: v.accepted.length,
           evidence: v.accepted.map((a) => ({ id: a.id, sources: a.evidence })),
-          rejected: v.rejected.map((r) => ({ id: r.id, reason: r.reason })),
-          hint: v.rejected.length
-            ? '被拒收的条目请按 reason 修正后重新调用本工具'
-            : '全部通过，可以提交结果'
+          rejected: rejectedOut,
+          hint
         };
       }
     },

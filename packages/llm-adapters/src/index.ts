@@ -96,7 +96,7 @@ export function createOllamaClient(config: Partial<LlmConfig> | undefined): LlmC
           // 关闭推理模型（如 deepseek-r1 / qwen3）默认冗长 thinking 链，避免工具调用/JSON 改写单步超时；
           // 若旧版 Ollama 或不支持 think 参数的模型返回 400，下面会自动去掉 think 重试一次。
           think: false,
-          options: { temperature: cfg.temperature }
+          options: { temperature: cfg.temperature, num_ctx: 8192 }
         };
         if (tools) body.tools = tools;
         else body.format = 'json';
