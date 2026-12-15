@@ -18,7 +18,7 @@ import * as readline from 'readline';
 export const PROTOCOL_VERSION = '2024-11-05';
 export const SERVER_INFO = {
   name: 'grad-resume-forge-mcp',
-  version: '1.16.0'
+  version: '1.16.2'
 };
 
 export interface JsonRpcRequest {
@@ -72,7 +72,7 @@ export const MCP_TOOLS: McpToolDef[] = [
       type: 'object',
       properties: {
         query: { type: 'string', description: '检索关键词或技术问题' },
-        topK: { type: 'number', description: '返回条数（1-15，默认 5）' }
+        topK: { type: 'number', description: '返回条数（1-10，默认 5）' }
       },
       required: ['query']
     }
@@ -97,12 +97,12 @@ export const MCP_TOOLS: McpToolDef[] = [
 interface EngineModule {
   matchJd: (profile: Record<string, unknown>, jd: string) => Record<string, unknown>;
   auditAiFlavor: (text: string) => Record<string, unknown>;
-  rewriteBullet: (text: string) => string;
+  rewriteBullet: (text: string, domain?: string, index?: number) => string;
   detectDomain: (text: string) => string;
 }
 
 interface RetrievalModule {
-  retrieveKnowledge: (query: string, opts?: { topK?: number; k?: number }) => Promise<{ results?: Array<Record<string, unknown>> }>;
+  retrieveKnowledge: (query: string, topK?: number) => Promise<{ results?: Array<Record<string, unknown>> }>;
 }
 
 function loadEngine(): EngineModule {
@@ -166,9 +166,9 @@ export async function callMcpTool(name: string, args: Record<string, unknown> = 
     const query = typeof args.query === 'string' ? args.query.trim() : '';
     if (!query) return errContent('参数 query 不能为空');
     const rawTopK = typeof args.topK === 'number' ? args.topK : 5;
-    const topK = Math.max(1, Math.min(15, Math.floor(rawTopK)));
+    const topK = Math.max(1, Math.min(10, Math.floor(rawTopK)));
     const retrieval = loadRetrieval();
-    const res = await retrieval.retrieveKnowledge(query, { topK, k: topK });
+    const res = await retrieval.retrieveKnowledge(query, topK);
     const hits = (res && Array.isArray(res.results) ? res.results : []).slice(0, topK);
     return okContent({ query, total: hits.length, hits });
   }
@@ -180,7 +180,8 @@ export async function callMcpTool(name: string, args: Record<string, unknown> = 
     if (!bullets.length) return errContent('参数 bullets 必须为非空字符串数组');
     const engine = loadEngine();
     const results = bullets.map((original, idx) => {
-      const rewritten = engine.rewriteBullet(original);
+      const domain = engine.detectDomain(original);
+      const rewritten = engine.rewriteBullet(original, domain, idx);
       return {
         id: `b${idx + 1}`,
         original,

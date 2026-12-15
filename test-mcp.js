@@ -105,24 +105,26 @@ async function main() {
       auditRes.result.isError === false && typeof auditPayload.score === 'number' && auditPayload.score < 100,
       auditPayload);
 
-    // 5. tools/call: search_knowledge
+    // 5. tools/call: search_knowledge（验证 topK 真实生效）
     const searchRes = await rpc(5, 'tools/call', {
       name: 'search_knowledge',
-      arguments: { query: 'Redis 缓存击穿 穿透', topK: 3 }
+      arguments: { query: 'Redis 缓存击穿 穿透', topK: 2 }
     });
     const searchPayload = JSON.parse(searchRes.result.content[0].text);
-    check('search_knowledge 命中 BM25 题库条目',
-      searchRes.result.isError === false && searchPayload.total > 0 && searchPayload.hits.length <= 3,
+    check('search_knowledge 命中 BM25 题库条目且遵守 topK=2',
+      searchRes.result.isError === false && searchPayload.total === 2 && searchPayload.hits.length === 2,
       searchPayload);
 
-    // 6. tools/call: rewrite_resume_bullets
+    // 6. tools/call: rewrite_resume_bullets（含非动词开头条目，不得拼出字面量 undefined）
     const rwRes = await rpc(6, 'tools/call', {
       name: 'rewrite_resume_bullets',
-      arguments: { bullets: ['参与了订单接口开发，具备扎实的编码能力，QPS 提升 40%'] }
+      arguments: { bullets: ['参与了订单接口开发，具备扎实的编码能力，QPS 提升 40%', '订单查询接口响应慢，优化后延迟降低 30%'] }
     });
     const rwPayload = JSON.parse(rwRes.result.content[0].text);
-    check('rewrite_resume_bullets 去套话且保留数字 40%',
-      rwRes.result.isError === false && rwPayload.count === 1 && rwPayload.rewrites[0].rewritten.includes('40%'),
+    check('rewrite_resume_bullets 去套话、保留数字且不拼出 undefined',
+      rwRes.result.isError === false && rwPayload.count === 2 &&
+      rwPayload.rewrites[0].rewritten.includes('40%') &&
+      rwPayload.rewrites.every((r) => !String(r.rewritten).includes('undefined')),
       rwPayload);
 
     // 7. 未知工具返回 isError: true

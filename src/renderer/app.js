@@ -39,6 +39,29 @@ function resetAccountState() {
   _agentMode = null;
   _agentModeUserSet = false;
   _agentPrefsLoaded = false;
+  if (typeof stopExamTimer === 'function') stopExamTimer();
+  if (typeof examState !== 'undefined') {
+    examState.view = 'home';
+    examState.paper = null;
+    examState.questions = [];
+    examState.attempt = null;
+    examState.answers = {};
+    examState.index = 0;
+    examState.result = null;
+    examState.wrongs = [];
+    examState.plan = null;
+  }
+  if (typeof codeState !== 'undefined') {
+    if (codeState.saveTimer) { clearTimeout(codeState.saveTimer); codeState.saveTimer = null; }
+    codeState.flushDraft = null;
+    codeState.question = null;
+    codeState.drafts = { javascript: '', python: '', cpp: '' };
+    codeState.draftFor = null;
+    codeState.draftLoaded = {};
+    codeState.subs = null;
+    codeState.subsFor = null;
+    if (codeState.solvedIds && typeof codeState.solvedIds.clear === 'function') codeState.solvedIds.clear();
+  }
   document.querySelectorAll('.modal-overlay').forEach(node => node.remove());
 }
 
@@ -291,7 +314,7 @@ tryResumeSession();
 // 既不随状态变化也不承载操作，属于装饰性文案——删掉不影响任何信息。
 (async () => {
   try {
-    const st = await window.api.updater.status();
+    const st = await call(window.api.updater.status());
     const el = document.getElementById('side-ver');
     if (el && st && st.version) {
       el.textContent = 'v' + st.version;
@@ -509,8 +532,7 @@ async function openAbout() {
                 localStorage.removeItem(TOKEN_KEY);
                 state.user = null;
                 state.token = null;
-                state.profile = null;
-                state.applications = [];
+                resetAccountState();
                 appView.style.display = 'none';
                 authView.style.display = 'grid';
                 authForm.reset();
@@ -752,7 +774,8 @@ function selectField(label, name, value, options) {
 // 保留 input[name=xxx] 结构，collectProfile 取值逻辑无需改动
 const PERIOD_YEARS = (function () {
   const y = [];
-  for (let i = new Date().getFullYear(); i >= 1980; i--) y.push(String(i));
+  // 覆盖未来 5 年（如 2027-2031 届在校应届生毕业时间）
+  for (let i = new Date().getFullYear() + 5; i >= 1980; i--) y.push(String(i));
   return y;
 })();
 const PERIOD_MONTHS = ['01', '02', '03', '04', '05', '06', '07', '08', '09', '10', '11', '12'];
@@ -790,7 +813,8 @@ function periodField(label, name, value) {
     const sY = startYear.value, sM = startMonth.value;
     const eY = endYear.value, eM = endMonth.value;
     endMonth.disabled = eY === '至今';
-    if (!sY || !sM) { hidden.value = ''; return; }
+    if (!sY) { hidden.value = ''; return; }
+    if (!sM) { hidden.value = sY; return; }
     const start = sY + '.' + sM;
     const end = eY === '至今' ? '至今' : eY + '.' + (eM || '06');
     hidden.value = start + ' - ' + end;
@@ -1178,8 +1202,8 @@ function renderProfile() {
   // 悬浮保存条：双栏后底部按钮易被忽略，改为钉在底部的工具条
   const saveBar = el('div', { class: 'save-bar' }, [
     el('div', { class: 'sb-stat' }, ['档案完成度 ' + stats.score + '% · Ctrl+S 保存']),
-    el('button', { class: 'btn btn-ghost btn-sm', type: 'button', onclick: onSaveProfile }, ['保存信息']),
-    el('button', { class: 'btn btn-primary btn-sm', type: 'button', onclick: async () => { if (await onSaveProfile(true)) navigate('resume'); } }, ['保存并生成简历 →'])
+    el('button', { class: 'btn btn-ghost btn-sm', type: 'button', onclick: () => { onSaveProfile(false).catch(() => {}); } }, ['保存信息']),
+    el('button', { class: 'btn btn-primary btn-sm', type: 'button', onclick: async () => { try { if (await onSaveProfile(true)) navigate('resume'); } catch (_) {} } }, ['保存并生成简历 →'])
   ]);
   saveBarRef = saveBar;
 
@@ -1334,7 +1358,7 @@ async function loadDemoProfile(kind) {
   // 已有真实档案时先确认，杜绝「一按示例全没了」
   if (hasData) {
     const ok = await modalConfirm('载入示例会替换当前档案',
-      '你当前填的档案会被这份示例顶掉。载入前我们会自动备份一份到右侧「<b>回炉快照</b>」，误载后仍可一键还原。确定继续吗？',
+      '你当前填的档案会被这份示例顶掉。载入前我们会自动备份一份到右侧「回炉快照」，误载后仍可一键还原。确定继续吗？',
       '载入示例并备份');
     if (!ok || generation !== accountGeneration) return;
   }
@@ -1979,7 +2003,8 @@ function openAgentConfig() {
   const hasKey = isCloudStored && !!(stored.hasKey || stored.apiKey);
   // 零门槛默认：没配过就选「应用内模型」——首次经国内镜像下载约 281MB，之后离线；
   // Ollama / 云端 API 是进阶选项，不设为默认（这正是"零门槛"的落点）
-  let provider = isCloudStored ? 'cloud' : 'embedded';
+  const isOllamaStored = stored.provider === 'ollama' && !!(_agentStatus && _agentStatus.available);
+  let provider = isOllamaStored ? 'ollama' : (isCloudStored ? 'cloud' : 'embedded');
 
   const overlay = el('div', { class: 'modal-overlay' });
   function close() {
@@ -2023,11 +2048,13 @@ function openAgentConfig() {
         el('button', {
           class: 'btn btn-ghost btn-sm', type: 'button',
           onclick: async () => {
-            // 必须先切到该模式并重建字段区，输入框才存在（否则赋值打在 undefined 上）
-            provider = 'ollama'; // 这些服务都是 OpenAI 兼容协议，走本地客户端即可
+            // Ollama 走原生协议（去掉 /v1 后缀）；LM Studio / llama.cpp / vLLM / Jan 等走 OpenAI 兼容协议
+            const isOllama = s.id === 'ollama' || /11434/.test(String(s.endpoint || ''));
+            provider = isOllama ? 'ollama' : 'cloud';
             renderFields();
-            endpointInput.value = s.endpoint;
+            endpointInput.value = isOllama ? String(s.endpoint || '').replace(/\/v1\/?$/, '') : s.endpoint;
             modelInput.value = s.models[0] || '';
+            if (!isOllama && keyInput && !keyInput.value) keyInput.value = 'local';
             toast('已填入 ' + s.name + '，点「保存」即生效', 'ok');
           }
         }, ['使用'])
@@ -2575,7 +2602,7 @@ window.addEventListener('keydown', (e) => {
   const profileRoute = document.getElementById('route-profile');
   if (!profileRoute || profileRoute.style.display === 'none') return;
   e.preventDefault();
-  onSaveProfile();
+  onSaveProfile(false).catch(() => {});
 });
 
 // ---------------- 页面 3：投递管理 ----------------
@@ -3285,19 +3312,23 @@ function jobCard(job) {
     type: 'button', title: '收藏 / 取消收藏',
     onclick: async (e) => {
       e.stopPropagation();
-      const saved = await call(window.api.jobs.mark(state.user.id, job.id, { starred: !job.starred }));
-      job.starred = saved.starred;
-      renderJobs();
+      try {
+        const saved = await call(window.api.jobs.mark(state.user.id, job.id, { starred: !job.starred }));
+        job.starred = saved.starred;
+        renderJobs();
+      } catch (err) { toast(err.message, 'err'); }
     }
   }, [job.starred ? '★' : '☆']));
   row.appendChild(el('button', {
     class: 'prio', type: 'button', title: '优先级（1-5，点击切换）',
     onclick: async (e) => {
       e.stopPropagation();
-      const next = ((job.priority || 3) % 5) + 1;
-      const saved = await call(window.api.jobs.mark(state.user.id, job.id, { priority: next }));
-      job.priority = saved.priority;
-      renderJobs();
+      try {
+        const next = ((job.priority || 3) % 5) + 1;
+        const saved = await call(window.api.jobs.mark(state.user.id, job.id, { priority: next }));
+        job.priority = saved.priority;
+        renderJobs();
+      } catch (err) { toast(err.message, 'err'); }
     }
   }, ['P' + (job.priority || 3)]));
   row.appendChild(el('button', {
@@ -5373,7 +5404,7 @@ async function loadVersion(v) {
     const hasData = !isProfileEmpty(state.profile);
     if (hasData) {
       const ok = await modalConfirm('载入版本「' + v.name + '」？',
-        '当前档案会被这个版本替换。载入前我们会自动把当前档案备份到右侧「<b>回炉快照</b>」，可随时还原。', '载入并备份');
+        '当前档案会被这个版本替换。载入前我们会自动把当前档案备份到右侧「回炉快照」，可随时还原。', '载入并备份');
       if (!ok || generation !== accountGeneration) return;
       try {
         await call(window.api.snapshots.save(ownerId, '载入版本前 · ' + fmtSnapshotTime(Date.now()), state.profile));

@@ -1023,7 +1023,7 @@ export function buildAgentTools(ctx: AgentCtx): ToolSpec[] {
             fix = '删除被点名的套话或空洞修饰，改用具体动词与量化结果';
           } else if (/体检评分下降/.test(r.reason)) {
             fix = '减少空洞词、保持精炼句式，避免比原文更冗长';
-          } else if (/过长|太长/.test(r.reason)) {
+          } else if (/过长|太长|超过\s*\d+\s*字/.test(r.reason)) {
             fix = '压缩字数至上限以内，同时保留全部数字';
           }
           return {
@@ -1373,13 +1373,18 @@ export function computeSemanticDiff(original: string, rewritten: string, jdText 
   const afterNumSet = new Set((after.match(numRe) || []).map((s) => s.replace(/\s+/g, '')));
   const preservedNumbers = beforeNums.filter((n) => afterNumSet.has(n));
 
-  // 2. 被剔除的 AI 套话
+  // 2. 被剔除的 AI 套话（仅统计原文中实际出现的套话/空洞词，排除「句子过长」「缺少量化」等结构提示）
+  const beforeLower = before.toLowerCase();
   const beforeCliches = (engine.auditAiFlavor(before).issues || [])
-    .map((i) => {
-      const rec = i as unknown as { type?: string; word?: string; msg?: string };
-      return rec.word || rec.msg || '';
+    .filter((i) => {
+      const t = (i && i.type) || '';
+      return t !== '句子过长' && t !== '缺少量化';
     })
-    .filter(Boolean);
+    .map((i) => {
+      const rec = i as unknown as { word?: string };
+      return rec.word || '';
+    })
+    .filter((w) => w && beforeLower.includes(w.toLowerCase()));
   const afterAuditText = after.toLowerCase();
   const removedCliches = Array.from(new Set(
     beforeCliches.filter((c) => !afterAuditText.includes(c.toLowerCase()))

@@ -108,6 +108,8 @@ assert(mock.questions.length === 3, '模拟面试按 maxRounds 生成 3 轮题�
 assert(mock.questions[0].stage === 'project_deep_dive', '第 1 题为项目深挖');
 assert(mock.questions[0].question.includes('简历锻造炉'), '项目深挖题引用了候选人真实项目名');
 assert(mock.questions.some((q) => q.stage === 'jd_probe'), '包含 JD 薄弱点/专业追问题');
+const jdGapQ = mock.questions.find((q) => q.stage === 'jd_probe' && q.focus.startsWith('JD 缺口补齐'));
+assert(!jdGapQ || (!jdGapQ.question.includes('「」') && jdGapQ.keywords.length > 0), 'JD 缺口追问题正确填入缺失技能名（非空「」）');
 
 const step1 = evaluateMockAnswer(mock, '当时遇到热点缓存击穿导致接口延迟飙升，我采用互斥锁与多级缓存重构查询链路，最终将 P99 耗时降低 40%，QPS 提升至 3000。');
 assert(step1.turn.score.quantification === 25, '含具体量化数据的回答量化分拿满 25');

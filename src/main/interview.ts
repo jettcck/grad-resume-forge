@@ -330,16 +330,18 @@ export function createMockInterviewSession(
   // 2. JD 缺失或核心技能追问
   if (questions.length < maxRounds && jdMatch && jdMatch.missing.length) {
     const missingNames = jdMatch.missing
-      .map((m) => (m as unknown as { skill?: string }).skill || '')
+      .map((m) => m.label)
       .filter(Boolean);
-    const gap = missingNames.slice(0, 2).join(' / ');
-    questions.push({
-      round: questions.length + 1,
-      stage: 'jd_probe',
-      question: `目标岗位 JD 重点要求「${gap}」，但你的简历里体现较少。请谈谈你对这项技术的理解，或者分享一个你快速补齐陌生技术栈的实战案例。`,
-      focus: `JD 缺口补齐（${gap}）`,
-      keywords: missingNames.slice(0, 3)
-    });
+    if (missingNames.length) {
+      const gap = missingNames.slice(0, 2).join(' / ');
+      questions.push({
+        round: questions.length + 1,
+        stage: 'jd_probe',
+        question: `目标岗位 JD 重点要求「${gap}」，但你的简历里体现较少。请谈谈你对这项技术的理解，或者分享一个你快速补齐陌生技术栈的实战案例。`,
+        focus: `JD 缺口补齐（${gap}）`,
+        keywords: missingNames.slice(0, 3)
+      });
+    }
   }
 
   // 3. 领域高频题补齐

@@ -1005,6 +1005,12 @@ assert(v7.rejected.length === 1 && /评分下降/.test(v7.rejected[0].reason), '
       'computeSemanticDiff 生成 removed/added 差异片段');
     assert(agent.buildTailoredVersionLabel('字节跳动', 'Agent 开发实习生') === '字节跳动 · Agent 开发实习生 定制版',
       'buildTailoredVersionLabel 生成规范的岗位定制版名称');
+    const longDiff = agent.computeSemanticDiff(
+      '负责核心订单查询链路改造并引入本地缓存与异步预热机制，高并发峰值场景下接口平均响应耗时由 120ms 降至 40ms',
+      '重构核心订单查询链路并引入多级缓存与异步预热，峰值接口平均耗时由 120ms 降至 40ms'
+    );
+    assert(!longDiff.removedCliches.some((c) => /单条|量化数据/.test(c)),
+      'computeSemanticDiff 不把「句子过长/缺少量化」结构提示误报为已移除套话');
   }
 
   console.log('\nAgent 自测完成:', pass, 'passed,', failCnt, 'failed | exitCode =', process.exitCode || 0);

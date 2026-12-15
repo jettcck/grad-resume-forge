@@ -157,7 +157,7 @@ function createWindow(): void {
     // 渲染进程崩溃/被结束：主进程侧的会话与临时密钥一起失效。
     // 只清「本次会话」的密钥（sessionKeys），落盘的加密密钥不受影响；
     // 渲染层重启后会拿本地 token 走 auth:session 自动恢复登录态。
-    forgetSession(mainWindow!.webContents.id);
+    forgetSession(wcId);
   });
 
   // 窗口销毁（关窗、整个 webContents 被销毁）：同样清掉会话与临时密钥，
@@ -1739,6 +1739,7 @@ ipcMain.handle('settings:save', (_e, key: string, value: unknown) => {
       if (!incoming.apiKey) {
         const prev = decryptAgentConfig(store.getSetting<LlmConfig>('agent', userId)) as LlmConfig | null;
         if (prev && prev.apiKey) incoming.apiKey = prev.apiKey;
+        else if (sessionKeys.has(userId)) incoming.apiKey = sessionKeys.get(userId);
       }
       sessionKeys.delete(userId); // 改为持久保存后，本次会话的临时密钥不再需要
       store.setSetting('agent', encryptAgentConfig(incoming), userId);
