@@ -3,8 +3,8 @@
   "generatedAt": "2026-11-19T16:44:07.866Z",
   "product": {
     "name": "grad-resume-forge",
-    "version": "1.16.2",
-    "commit": "3cd09b6",
+    "version": "1.16.3",
+    "commit": "24f2b6c",
     "commitDate": "2026-11-06T15:42:03+08:00",
     "author": "jettcck <2653921463@qq.com>"
   },

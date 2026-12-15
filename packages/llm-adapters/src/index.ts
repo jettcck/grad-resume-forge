@@ -46,6 +46,16 @@ function normalizeUsage(raw: unknown): LlmUsage | undefined {
 export function createOllamaClient(config: Partial<LlmConfig> | undefined): LlmClient {
   const cfg = Object.assign({}, DEFAULTS, config || {}) as Required<Pick<LlmConfig, 'endpoint' | 'model' | 'temperature' | 'timeout'>> & LlmConfig;
   const base = String(cfg.endpoint || '').replace(/\/+$/, '');
+  // 本地 OpenAI 兼容服务（LM Studio / llama.cpp / vLLM / Jan 等）端点以 /v1 结尾：
+  // 复用 OpenAI 兼容客户端（/v1/models + /v1/chat/completions），避免拼出 /v1/api/tags 导致 404。
+  if (/\/v1$/i.test(base)) {
+    const compat = createOpenAiClient(Object.assign({}, cfg, {
+      provider: 'cloud' as const,
+      endpoint: base,
+      apiKey: cfg.apiKey || 'local'
+    }));
+    return Object.assign({}, compat, { provider: 'ollama' as const });
+  }
 
   async function fetchJson<T>(path: string, body: unknown, timeoutMs?: number): Promise<T> {
     const ctrl = new AbortController();

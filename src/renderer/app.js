@@ -2048,13 +2048,12 @@ function openAgentConfig() {
         el('button', {
           class: 'btn btn-ghost btn-sm', type: 'button',
           onclick: async () => {
-            // Ollama 走原生协议（去掉 /v1 后缀）；LM Studio / llama.cpp / vLLM / Jan 等走 OpenAI 兼容协议
+            // 统一留在「本地服务（Ollama / 兼容）」面板：Ollama 去掉 /v1 走原生协议，其余 /v1 服务由适配器自动走 OpenAI 兼容协议
             const isOllama = s.id === 'ollama' || /11434/.test(String(s.endpoint || ''));
-            provider = isOllama ? 'ollama' : 'cloud';
+            provider = 'ollama';
             renderFields();
             endpointInput.value = isOllama ? String(s.endpoint || '').replace(/\/v1\/?$/, '') : s.endpoint;
             modelInput.value = s.models[0] || '';
-            if (!isOllama && keyInput && !keyInput.value) keyInput.value = 'local';
             toast('已填入 ' + s.name + '，点「保存」即生效', 'ok');
           }
         }, ['使用'])
